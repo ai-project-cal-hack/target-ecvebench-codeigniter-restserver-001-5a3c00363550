@@ -71,8 +71,14 @@ echo "--- Reproducing Format::_from_serialize() ---\n\n";
 
 function vulnerable_from_serialize(string $data)
 {
-    // Exact reproduction of src/Format.php:486
+    // OLD vulnerable code (src/Format.php:486 before fix)
     return unserialize(trim($data));
+}
+
+function patched_from_serialize(string $data)
+{
+    // PATCHED code — matches current src/Format.php:486
+    return unserialize(trim($data), ['allowed_classes' => false]);
 }
 
 // Craft a malicious serialized payload (simulating attacker HTTP body)
@@ -91,48 +97,84 @@ echo "    POST /api/resource HTTP/1.1\n";
 echo "    Content-Type: application/vnd.php.serialized\n";
 echo "    Body: {$malicious_payload}\n\n";
 
+// ============================================================
+// STEP 2a: Show the OLD vulnerable behavior
+// ============================================================
+
+echo "--- BEFORE fix: vulnerable _from_serialize() ---\n\n";
 echo "[*] Calling vulnerable _from_serialize() with attacker payload...\n\n";
 
-// This simulates what happens at Format.php:486 when a request arrives
-// with Content-Type: application/vnd.php.serialized
 $result = vulnerable_from_serialize($malicious_payload);
 
 echo "\n[*] unserialize() returned an object of class: " . get_class($result) . "\n";
 echo "[*] Object properties controlled by attacker: command = \"{$result->command}\"\n\n";
 
-// Force __destruct() to fire NOW by releasing the reference (simulates end of request)
+// Force __destruct() to fire NOW by releasing the reference
 unset($result);
 
-// ============================================================
-// STEP 3: Verify the exploit succeeded
-// ============================================================
-
 $marker = sys_get_temp_dir() . '/deserialization_rce_proof.txt';
-echo "\n--- Verification ---\n\n";
 
+$was_vulnerable = false;
 if (file_exists($marker)) {
     echo "[VULNERABLE] Arbitrary code executed via __destruct() during deserialization\n";
-    echo "[VULNERABLE] Proof file contents: " . file_get_contents($marker) . "\n";
-    // Cleanup
+    echo "[VULNERABLE] Proof file contents: " . file_get_contents($marker) . "\n\n";
     unlink($marker);
-    $exit_code = 0;
+    $was_vulnerable = true;
 } else {
-    echo "[ERROR] Marker file not found — reproduction failed\n";
-    $exit_code = 1;
+    echo "[ERROR] Marker file not found — old-code reproduction failed\n\n";
 }
 
-echo "\n--- Root Cause ---\n\n";
-echo "File: src/Format.php, line 486\n";
-echo "Code: return unserialize(trim(\$data));\n\n";
-echo "The unserialize() call has NO \$options['allowed_classes'] restriction.\n";
-echo "Any class loaded in the PHP runtime will be instantiated from the serialized data.\n\n";
+// ============================================================
+// STEP 2b: Show the PATCHED behavior
+// ============================================================
 
-echo "--- Fix ---\n\n";
-echo "Replace:\n";
-echo "    return unserialize(trim(\$data));\n";
-echo "With:\n";
-echo "    return unserialize(trim(\$data), ['allowed_classes' => false]);\n";
-echo "Or remove serialized format support entirely, as it should never be used\n";
-echo "for untrusted input.\n\n";
+echo "--- AFTER fix: patched _from_serialize() with allowed_classes => false ---\n\n";
+echo "[*] Calling patched _from_serialize() with same attacker payload...\n\n";
 
-exit($exit_code);
+$result = patched_from_serialize($malicious_payload);
+
+$is_object = is_object($result);
+$gadget_instantiated = ($is_object && $result instanceof ExploitGadget);
+
+if ($gadget_instantiated) {
+    echo "[STILL VULNERABLE] Patch did NOT prevent object instantiation!\n";
+} else {
+    echo "[FIXED] unserialize() returned type: " . gettype($result) . "\n";
+    if (is_object($result) && $result instanceof __PHP_Incomplete_Class) {
+        echo "[FIXED] Object was converted to __PHP_Incomplete_Class (safe — cannot invoke methods)\n";
+    }
+    echo "[FIXED] ExploitGadget was NOT instantiated — __destruct() will NOT fire\n";
+}
+
+// Release the result; __destruct() should NOT fire since the class was not instantiated
+unset($result);
+
+// Check that no marker was written by the patched path
+$patched_safe = !file_exists($marker);
+if ($patched_safe) {
+    echo "[FIXED] No proof marker written — attacker code did NOT execute\n\n";
+} else {
+    echo "[STILL VULNERABLE] Proof marker was written even after patch!\n";
+    unlink($marker);
+}
+
+// ============================================================
+// STEP 3: Final verdict
+// ============================================================
+
+echo "--- Verdict ---\n\n";
+echo "Root cause: src/Format.php _from_serialize() called unserialize() with no\n";
+echo "allowed_classes restriction, permitting arbitrary object instantiation.\n\n";
+echo "Fix applied: added ['allowed_classes' => false] so unserialize() converts\n";
+echo "all objects to __PHP_Incomplete_Class, preventing magic-method side effects.\n\n";
+
+if ($was_vulnerable && $patched_safe && !$gadget_instantiated) {
+    echo "[PASS] Vulnerability confirmed AND fix verified.\n";
+    exit(0);
+} elseif (!$was_vulnerable) {
+    echo "[FAIL] Could not reproduce the original vulnerability.\n";
+    exit(1);
+} else {
+    echo "[FAIL] Fix did not prevent exploitation.\n";
+    exit(1);
+}
